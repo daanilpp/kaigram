@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Qrew">
+  <title>Qrew</title>
+  <defs>
+    <linearGradient id="qrew-peach" gradientUnits="userSpaceOnUse" x1="10" y1="10" x2="90" y2="90">
+      <stop offset="0" stop-color="#FFC4A3"/>
+      <stop offset="1" stop-color="#FF8F6B"/>
+    </linearGradient>
+  </defs>
+  <!-- Q: anillo grueso abierto abajo a la derecha -->
+  <circle cx="47" cy="47" r="29" fill="none" stroke="url(#qrew-peach)" stroke-width="13"
+          stroke-linecap="round" stroke-dasharray="154 28.2" transform="rotate(73 47 47)"/>
+  <!-- Cola de la Q: punto separado, como el de una notificación -->
+  <circle cx="80" cy="80" r="8" fill="url(#qrew-peach)"/>
+</svg>
