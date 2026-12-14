@@ -10,6 +10,7 @@ export const isDemo = !SUPABASE_URL || !SUPABASE_ANON_KEY;
 export const supabase = isDemo ? null : createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 export const POST_TYPES = ['photo', 'text', 'activity', 'review', 'event'];
+export const VAPID_PUBLIC_KEY = 'BERN9LAhlVv1HLAmgDHOs23EIr6gk_x3q9NFYC0eQrQ9x6H-zBJNwztDwg8kjVYT33uH4E60K2yzvPNjI6Z4xe4';
 
 /* ------------------------------------------------------------------ */
 /* Modo demo                                                           */
@@ -92,6 +93,8 @@ function seed() {
       { id: 'n1', user_id: 'u-daniel', actor_id: 'u-kai', type: 'like', post_id: 'p2', body: '', is_read: false, created_at: hoursAgo(4) },
       { id: 'n2', user_id: 'u-daniel', actor_id: 'u-corina', type: 'comment', post_id: 'p4', body: '¡Yo me apunto!', is_read: false, created_at: hoursAgo(11) },
     ],
+    poll_votes: [],
+    story_reactions: [],
     sessionUserId: null,
   };
 }
@@ -227,7 +230,7 @@ export const api = {
       const byId = Object.fromEntries(d.users.map((u) => [u.id, publicUser(u)]));
       return enrichAll(d, byId, meId);
     }
-    const [users, posts, follows, saves, stories, highlights, hlStories, convs, members, messages, attendees, notifications] = await Promise.all([
+    const [users, posts, follows, saves, stories, highlights, hlStories, convs, members, messages, attendees, notifications, pollVotes, storyReactions] = await Promise.all([
       safeQuery(supabase.from('profiles').select(PROFILE_COLS).order('username')),
       safeQuery(supabase.from('posts').select('*, likes(user_id), comments(id, text, created_at, user_id)').order('created_at', { ascending: false }).limit(200)),
       safeQuery(supabase.from('follows').select('*')),
@@ -240,12 +243,15 @@ export const api = {
       safeQuery(supabase.from('messages').select('*').order('created_at', { ascending: true }).limit(500)),
       safeQuery(supabase.from('event_attendees').select('*')),
       safeQuery(supabase.from('notifications').select('*').eq('recipient_id', meId).order('created_at', { ascending: false }).limit(100)),
+      safeQuery(supabase.from('poll_votes').select('*')),
+      safeQuery(supabase.from('story_reactions').select('*')),
     ]);
     const byId = Object.fromEntries(users.map((u) => [u.id, u]));
     return enrichAll({
       users, posts, follows, saves, stories, highlights,
       highlight_stories: hlStories, conversations: convs,
       conversation_members: members, messages, event_attendees: attendees, notifications,
+      poll_votes: pollVotes, story_reactions: storyReactions,
       likes: [], comments: [],
     }, byId, meId);
   },
@@ -497,6 +503,41 @@ export const api = {
     return () => { supabase.removeChannel(channel); };
   },
 
+  async votePoll(userId, postId, optionIndex) {
+    if (isDemo) {
+      const d = loadDemo();
+      d.poll_votes = (d.poll_votes || []).filter((v) => !(v.post_id === postId && v.user_id === userId));
+      d.poll_votes.push({ post_id: postId, user_id: userId, option_index: optionIndex });
+      saveDemo(d); return;
+    }
+    const { error } = await supabase.from('poll_votes')
+      .upsert({ post_id: postId, user_id: userId, option_index: optionIndex });
+    if (error) throw error;
+  },
+
+  async reactStory(userId, storyId, reaction) {
+    if (isDemo) {
+      const d = loadDemo();
+      d.story_reactions = (d.story_reactions || []).filter((r) => !(r.story_id === storyId && r.user_id === userId));
+      d.story_reactions.push({ story_id: storyId, user_id: userId, reaction });
+      saveDemo(d); return;
+    }
+    const { error } = await supabase.from('story_reactions')
+      .upsert({ story_id: storyId, user_id: userId, reaction });
+    if (error) throw error;
+  },
+
+  async savePushSubscription(userId, subscription) {
+    if (isDemo) return;
+    const json = subscription.toJSON();
+    const { error } = await supabase.from('push_subscriptions').upsert({
+      user_id: userId, endpoint: json.endpoint,
+      p256dh: json.keys.p256dh, auth: json.keys.auth,
+      user_agent: navigator.userAgent,
+    }, { onConflict: 'user_id,endpoint' });
+    if (error) throw error;
+  },
+
   async uploadImage(userId, file) {
     const dataUrl = await resizeToDataUrl(file);
     if (isDemo) return dataUrl;
@@ -525,6 +566,8 @@ function enrichAll(d, byId, meId) {
   const push = (map, key, val) => { (map[key] = map[key] || []).push(val); };
   (d.likes || []).forEach((l) => push(likesByPost, l.post_id, l));
   (d.comments || []).forEach((c) => push(commentsByPost, c.post_id, c));
+  const votesByPost = {};
+  (d.poll_votes || []).forEach((v) => push(votesByPost, v.post_id, v));
   const attendeesByPost = {};
   (d.event_attendees || []).forEach((a) => push(attendeesByPost, a.post_id, a.user_id));
   const savedIds = new Set((d.saves || []).filter((s) => s.user_id === meId).map((s) => s.post_id));
@@ -543,6 +586,7 @@ function enrichAll(d, byId, meId) {
         author: byId[p.user_id],
         likes, comments,
         attendees: (attendeesByPost[p.id] || []).map((id) => byId[id]).filter(Boolean),
+        pollVotes: votesByPost[p.id] || [],
         saved: savedIds.has(p.id),
       };
     });
@@ -566,9 +610,11 @@ function enrichAll(d, byId, meId) {
       return last(b) - last(a);
     });
 
+  const reactionsByStory = {};
+  (d.story_reactions || []).forEach((r) => push(reactionsByStory, r.story_id, r));
   const stories = (d.stories || [])
     .filter((s) => new Date(s.expires_at) > new Date())
-    .map((s) => ({ ...s, author: byId[s.user_id] }));
+    .map((s) => ({ ...s, author: byId[s.user_id], reactions: reactionsByStory[s.id] || [] }));
   const hlStoryIds = {};
   (d.highlight_stories || []).forEach((x) => push(hlStoryIds, x.highlight_id, x.story_id));
   const storyById = Object.fromEntries((d.stories || []).map((s) => [s.id, { ...s, author: byId[s.user_id] }]));

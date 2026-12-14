@@ -5,7 +5,7 @@ import {
   Clock, Users, Star, ImagePlus, Send, Lock, Globe, Moon, Sun, MonitorSmartphone,
   LogOut, Check, Dumbbell, BookOpen, Clapperboard, Gamepad2, Tv, Sparkles, Download,
 } from 'lucide-react';
-import { api, isDemo } from './store.js';
+import { api, isDemo, VAPID_PUBLIC_KEY } from './store.js';
 
 /* ---------------- utilidades ---------------- */
 const initials = (u) => (u?.full_name || u?.username || '?').trim().slice(0, 1).toUpperCase();
@@ -476,6 +476,20 @@ function StoryViewer({ me, data, startUserId, onClose, refresh, goProfile }) {
           </div>
         </header>
         {story.caption && <p className="story-caption">{story.caption}</p>}
+        {story.user_id !== me.id && (
+          <div className="story-reactions">
+            {['❤️', '🔥', '😂', '😮', '🍑'].map((emoji) => (
+              <button key={emoji} aria-label={`Reaccionar ${emoji}`}
+                className={(story.reactions || []).some((r) => r.user_id === me.id && r.reaction === emoji) ? 'mine' : ''}
+                onClick={async () => { await api.reactStory(me.id, story.id, emoji); await refresh(); }}>
+                {emoji}
+              </button>
+            ))}
+          </div>
+        )}
+        {story.user_id === me.id && (story.reactions || []).length > 0 && (
+          <p className="story-caption">{(story.reactions || []).map((r) => r.reaction).join(' ')}</p>
+        )}
         <button className="story-nav left" onClick={prev} aria-label="Anterior"><ChevronLeft size={28} /></button>
         <button className="story-nav right" onClick={next} aria-label="Siguiente"><ChevronRight size={28} /></button>
       </div>
@@ -581,6 +595,7 @@ function FollowRow({ me, user, ctx, refresh, goProfile }) {
 function PostCard({ me, post, refresh, goProfile, navigate }) {
   const [comment, setComment] = useState('');
   const [showComments, setShowComments] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const liked = post.likes.some((l) => l.user_id === me.id);
   const joined = post.attendees.some((u) => u.id === me.id);
@@ -614,12 +629,18 @@ function PostCard({ me, post, refresh, goProfile, navigate }) {
           </span>
         </button>
         <span className="type-badge">{TYPE_LABEL[post.post_type] || 'Foto'}</span>
-        {post.user_id === me.id && (
-          <button className="icon-btn" title="Eliminar publicación"
-            onClick={() => { if (confirm('¿Eliminar esta publicación?')) act(() => api.deletePost(post.id)); }}>
+        {post.user_id === me.id && (confirmDelete ? (
+          <span className="confirm-delete">
+            <button className="btn-danger small" disabled={busy}
+              onClick={() => act(() => api.deletePost(post.id))}>Eliminar</button>
+            <button className="btn-secondary small" onClick={() => setConfirmDelete(false)}>No</button>
+          </span>
+        ) : (
+          <button className="icon-btn" title="Eliminar publicación" aria-label="Eliminar publicación"
+            onClick={() => setConfirmDelete(true)}>
             <Trash2 size={18} />
           </button>
-        )}
+        ))}
       </header>
 
       {post.post_type === 'event' && (
@@ -653,7 +674,10 @@ function PostCard({ me, post, refresh, goProfile, navigate }) {
         </div>
       )}
 
-      {post.image_url && (
+      {(meta.media?.length > 1) ? (
+        <Carousel images={meta.media} alt={post.caption || post.title || 'Publicación'}
+          onDoubleClick={() => { if (!liked) act(() => api.toggleLike(me.id, post.id, false)); }} />
+      ) : post.image_url && (
         <img className="post-img" src={post.image_url} alt={post.caption || post.title || 'Publicación'}
           loading="lazy" onDoubleClick={() => { if (!liked) act(() => api.toggleLike(me.id, post.id, false)); }} />
       )}
@@ -683,6 +707,9 @@ function PostCard({ me, post, refresh, goProfile, navigate }) {
         {post.body && <p className={post.post_type === 'text' ? 'text-post' : 'post-text'}>
           <RichText text={post.body} onProfile={goProfile} /></p>}
 
+        {meta.poll?.options?.length > 1 && (
+          <Poll me={me} post={post} act={act} />
+        )}
         {post.post_type === 'event' && (
           <div className="event-join">
             <div className="attendee-avatars">
@@ -727,15 +754,56 @@ function PostCard({ me, post, refresh, goProfile, navigate }) {
   );
 }
 
+function Carousel({ images, alt, onDoubleClick }) {
+  const [i, setI] = useState(0);
+  return (
+    <div className="carousel">
+      <img className="post-img" src={images[i]} alt={`${alt} (${i + 1}/${images.length})`}
+        loading="lazy" onDoubleClick={onDoubleClick} />
+      {i > 0 && <button className="carousel-btn left" onClick={() => setI(i - 1)} aria-label="Foto anterior"><ChevronLeft size={20} /></button>}
+      {i < images.length - 1 && <button className="carousel-btn right" onClick={() => setI(i + 1)} aria-label="Foto siguiente"><ChevronRight size={20} /></button>}
+      <span className="carousel-count">{i + 1}/{images.length}</span>
+      <span className="carousel-dots">
+        {images.map((_, n) => <span key={n} className={n === i ? 'on' : ''} />)}
+      </span>
+    </div>
+  );
+}
+
+function Poll({ me, post, act }) {
+  const options = post.metadata.poll.options;
+  const votes = post.pollVotes || [];
+  const mine = votes.find((v) => v.user_id === me.id)?.option_index;
+  const total = votes.length;
+  return (
+    <div className="poll">
+      {post.metadata.poll.question && <p className="poll-q">{post.metadata.poll.question}</p>}
+      {options.map((opt, i) => {
+        const count = votes.filter((v) => v.option_index === i).length;
+        const pct = total ? Math.round((count / total) * 100) : 0;
+        return (
+          <button key={i} className={mine === i ? 'poll-opt mine' : 'poll-opt'}
+            onClick={() => act(() => api.votePoll(me.id, post.id, i))}>
+            <span className="poll-bar" style={{ width: `${pct}%` }} />
+            <span className="poll-label">{opt}{mine === i ? ' ✓' : ''}</span>
+            <span className="poll-pct">{total ? `${pct}%` : ''}</span>
+          </button>
+        );
+      })}
+      <small className="muted">{total} {total === 1 ? 'voto' : 'votos'}</small>
+    </div>
+  );
+}
+
 /* ---------------- crear ---------------- */
 function CreatePost({ me, onClose, onCreated }) {
   const [type, setType] = useState('photo');
   const [form, setForm] = useState({
     caption: '', body: '', title: '', location: '', imageUrl: '',
     activity: 'Tenis', duration_min: '', distance_km: '', intensity: 'Media',
-    kind: 'Película', subject: '', rating: 4, starts_at: '', capacity: '',
+    kind: 'Película', subject: '', rating: 4, starts_at: '', capacity: '', pollQuestion: '', pollOptions: '',
   });
-  const [file, setFile] = useState(null);
+  const [files, setFiles] = useState([]);
   const [preview, setPreview] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -743,22 +811,29 @@ function CreatePost({ me, onClose, onCreated }) {
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
 
   const pickFile = (e) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    setFile(f); setForm({ ...form, imageUrl: '' });
-    setPreview(URL.createObjectURL(f));
+    const picked = [...(e.target.files || [])].slice(0, 10);
+    if (!picked.length) return;
+    setFiles(picked); setForm({ ...form, imageUrl: '' });
+    setPreview(URL.createObjectURL(picked[0]));
   };
 
   const submit = async (e) => {
     e.preventDefault();
     setBusy(true); setError('');
     try {
-      const image_url = file ? await api.uploadImage(me.id, file) : form.imageUrl.trim();
+      const uploaded = [];
+      for (const f of files) uploaded.push(await api.uploadImage(me.id, f));
+      const image_url = uploaded[0] || form.imageUrl.trim();
       if (type === 'photo' && !image_url) throw new Error('Elige una foto o pega la URL de una imagen.');
       if (type === 'text' && !form.body.trim()) throw new Error('Escribe algo primero.');
       if (type === 'review' && !form.subject.trim()) throw new Error('Di qué estás reseñando.');
       if (type === 'event' && (!form.title.trim() || !form.starts_at)) throw new Error('El evento necesita título, fecha y hora.');
-      const metadata = type === 'activity'
+      const pollOptions = form.pollOptions.split('\n').map((x) => x.trim()).filter(Boolean).slice(0, 6);
+      const metadata = type === 'text' && pollOptions.length > 1
+        ? { poll: { question: form.pollQuestion.trim(), options: pollOptions } }
+        : type === 'photo' && uploaded.length > 1
+          ? { media: uploaded }
+          : type === 'activity'
         ? { activity: form.activity, duration_min: Number(form.duration_min) || null, distance_km: Number(form.distance_km) || null, intensity: form.intensity }
         : type === 'review'
           ? { kind: form.kind, subject: form.subject.trim(), rating: form.rating }
@@ -827,12 +902,12 @@ function CreatePost({ me, onClose, onCreated }) {
         )}
 
         {(preview || form.imageUrl) && <img className="create-preview" src={preview || form.imageUrl} alt="Vista previa" />}
-        <input ref={fileRef} type="file" accept="image/*" hidden onChange={pickFile} />
+        <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={pickFile} />
         <button type="button" className="btn-secondary" onClick={() => fileRef.current.click()}>
-          <ImagePlus size={18} /> {type === 'photo' ? 'Elegir foto *' : 'Añadir foto (opcional)'}
+          <ImagePlus size={18} /> {files.length > 1 ? `${files.length} fotos elegidas (carrusel)` : type === 'photo' ? 'Elegir fotos *' : 'Añadir foto (opcional)'}
         </button>
         <input placeholder="…o pega la URL de una imagen" value={form.imageUrl}
-          onChange={(e) => { setForm({ ...form, imageUrl: e.target.value }); setFile(null); setPreview(''); }} />
+          onChange={(e) => { setForm({ ...form, imageUrl: e.target.value }); setFiles([]); setPreview(''); }} />
 
         {type !== 'text' && (
           <input placeholder={type === 'photo' ? 'Pie de foto…' : 'Resumen corto…'} value={form.caption} onChange={set('caption')} />
@@ -840,6 +915,12 @@ function CreatePost({ me, onClose, onCreated }) {
         <textarea rows={type === 'text' ? 6 : 3}
           placeholder={type === 'text' ? '¿Qué quieres contar a tu Qrew?' : type === 'event' ? 'Qué se hará, qué hay que llevar…' : 'Cuéntalo con tus palabras…'}
           value={form.body} onChange={set('body')} />
+        {type === 'text' && (
+          <>
+            <input placeholder="Pregunta de encuesta (opcional)" value={form.pollQuestion} onChange={set('pollQuestion')} />
+            <textarea rows={3} placeholder={'Opciones de la encuesta, una por línea\nSí\nNo'} value={form.pollOptions} onChange={set('pollOptions')} />
+          </>
+        )}
         {(type === 'photo' || type === 'event' || type === 'activity') && (
           <input placeholder="Ubicación (opcional)" value={form.location} onChange={set('location')} />
         )}
@@ -1361,6 +1442,12 @@ function EditProfile({ me, onClose, onSaved }) {
   );
 }
 
+function urlBase64ToUint8Array(base64) {
+  const padding = '='.repeat((4 - (base64.length % 4)) % 4);
+  const raw = atob((base64 + padding).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
+}
+
 /* ---------------- ajustes ---------------- */
 function SettingsPage({ me, themePref, setThemePref, refresh, onMeUpdated, onSignOut }) {
   const [busy, setBusy] = useState(false);
@@ -1442,6 +1529,16 @@ function SettingsPage({ me, themePref, setThemePref, refresh, onMeUpdated, onSig
             <button className="btn-secondary small" onClick={async () => {
               const res = await Notification.requestPermission();
               setNotifState(res);
+              if (res === 'granted' && 'serviceWorker' in navigator && 'PushManager' in window) {
+                try {
+                  const reg = await navigator.serviceWorker.ready;
+                  const sub = await reg.pushManager.subscribe({
+                    userVisibleOnly: true,
+                    applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY),
+                  });
+                  await api.savePushSubscription(me.id, sub);
+                } catch { /* el permiso queda activado igualmente */ }
+              }
             }}>Activar</button>
           )}
         </div>

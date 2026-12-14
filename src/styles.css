@@ -449,3 +449,56 @@ a { color: var(--peach-strong); }
   .chat-page { height: calc(100dvh - 176px); }
   .auth-card { padding: 28px 22px; }
 }
+
+/* carrusel, encuestas y reacciones */
+.carousel { position: relative; }
+.carousel-btn {
+  position: absolute; top: 50%; transform: translateY(-50%); z-index: 2;
+  width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center;
+  background: rgba(20,22,26,.55); color: #fff;
+}
+.carousel-btn.left { left: 10px; }
+.carousel-btn.right { right: 10px; }
+.carousel-count {
+  position: absolute; top: 10px; right: 10px; z-index: 2; color: #fff;
+  background: rgba(20,22,26,.55); font-size: 12px; font-weight: 700;
+  padding: 3px 9px; border-radius: 999px;
+}
+.carousel-dots {
+  position: absolute; bottom: 10px; left: 0; right: 0; z-index: 2;
+  display: flex; gap: 5px; justify-content: center;
+}
+.carousel-dots span { width: 7px; height: 7px; border-radius: 50%; background: rgba(255,255,255,.55); }
+.carousel-dots span.on { background: var(--peach-strong); }
+.poll { display: grid; gap: 8px; margin-top: 4px; }
+.poll-q { font-weight: 700; }
+.poll-opt {
+  position: relative; overflow: hidden; text-align: left; width: 100%;
+  border: 1px solid var(--border); border-radius: 12px; padding: 10px 13px;
+  display: flex; justify-content: space-between; gap: 10px; font-weight: 600;
+}
+.poll-opt:hover { border-color: var(--peach); }
+.poll-opt.mine { border-color: var(--peach-strong); }
+.poll-bar {
+  position: absolute; inset: 0 auto 0 0; background: var(--peach-soft);
+  transition: width .3s ease;
+}
+.poll-label, .poll-pct { position: relative; }
+.poll-pct { color: var(--muted); }
+.story-reactions {
+  position: absolute; bottom: 22px; left: 0; right: 0; z-index: 4;
+  display: flex; gap: 10px; justify-content: center;
+}
+.story-reactions button {
+  font-size: 26px; width: 52px; height: 52px; border-radius: 50%;
+  background: rgba(20,22,26,.45); display: grid; place-items: center;
+  transition: transform .12s ease;
+}
+.story-reactions button:hover { transform: scale(1.15); }
+.story-reactions button.mine { background: var(--peach-strong); }
+
+.confirm-delete { display: inline-flex; gap: 6px; align-items: center; }
+.btn-danger {
+  background: var(--danger); color: #fff; font-weight: 700; border-radius: 12px;
+  padding: 8px 14px; font-size: 14px;
+}
