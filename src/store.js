@@ -183,9 +183,13 @@ export const api = {
       d.sessionUserId = user.id; saveDemo(d);
       return publicUser(user);
     }
-    // Las cuentas de prueba se crearon con correos @kaigram.app: acepta
-    // también escribir solo el nombre de usuario (p. ej. «kai»).
-    const loginEmail = email.includes('@') ? email : `${email.trim().toLowerCase()}@kaigram.app`;
+    // Acepta entrar con nombre de usuario: se busca su correo asociado.
+    // Las cuentas de prueba usan correos @kaigram.app como respaldo.
+    let loginEmail = email.trim();
+    if (!loginEmail.includes('@')) {
+      const { data: found } = await supabase.rpc('email_for_username', { p_username: loginEmail });
+      loginEmail = found || `${loginEmail.toLowerCase()}@kaigram.app`;
+    }
     const { data, error } = await supabase.auth.signInWithPassword({ email: loginEmail, password });
     if (error) {
       if (/email not confirmed/i.test(error.message)) throw new Error('Tu correo aún no está confirmado. Revisa tu bandeja de entrada.');
@@ -284,8 +288,9 @@ export const api = {
       d.event_attendees = d.event_attendees.filter((a) => a.post_id !== postId);
       saveDemo(d); return;
     }
-    const { error } = await supabase.from('posts').delete().eq('id', postId);
+    const { data, error } = await supabase.from('posts').delete().eq('id', postId).select('id');
     if (error) throw error;
+    if (!data?.length) throw new Error('No se ha podido eliminar la publicación. Puede que ya no exista o que no sea tuya.');
   },
 
   async toggleLike(userId, postId, liked) {
@@ -376,8 +381,8 @@ export const api = {
     if (error) throw error;
   },
 
-  async createStory(userId, { image_url, caption }) {
-    const row = { user_id: userId, image_url, caption: caption || '' };
+  async createStory(userId, { image_url, caption, close_friends }) {
+    const row = { user_id: userId, image_url, body: caption || '', close_friends: !!close_friends };
     if (isDemo) {
       const d = loadDemo();
       const s = { id: 's-' + uid(), ...row, created_at: new Date().toISOString(), expires_at: hoursAhead(24) };
@@ -386,6 +391,27 @@ export const api = {
     const { data, error } = await supabase.from('stories').insert(row).select().single();
     if (error) throw error;
     return data;
+  },
+
+  async getCloseFriends(userId) {
+    if (isDemo) return [];
+    const { data, error } = await supabase.from('close_friends')
+      .select('friend_id').eq('owner_id', userId);
+    if (error) return [];
+    return data.map((x) => x.friend_id);
+  },
+
+  async toggleCloseFriend(userId, friendId, add) {
+    if (isDemo) return;
+    if (add) {
+      const { error } = await supabase.from('close_friends')
+        .insert({ owner_id: userId, friend_id: friendId });
+      if (error && !/duplicate/i.test(error.message)) throw error;
+    } else {
+      const { error } = await supabase.from('close_friends').delete()
+        .eq('owner_id', userId).eq('friend_id', friendId);
+      if (error) throw error;
+    }
   },
 
   async deleteStory(storyId) {
@@ -426,6 +452,51 @@ export const api = {
     if (error && !/duplicate/i.test(error.message)) throw error;
   },
 
+  async updateHighlight(highlightId, { title, cover_url }) {
+    if (isDemo) {
+      const d = loadDemo();
+      const h = d.highlights.find((x) => x.id === highlightId);
+      if (h) { if (title !== undefined) h.title = title; if (cover_url !== undefined) h.cover_url = cover_url; }
+      saveDemo(d); return;
+    }
+    const patch = {};
+    if (title !== undefined) patch.title = title;
+    if (cover_url !== undefined) patch.cover_url = cover_url;
+    const { error } = await supabase.from('highlights').update(patch).eq('id', highlightId);
+    if (error) throw error;
+  },
+
+  async deleteHighlight(highlightId) {
+    if (isDemo) {
+      const d = loadDemo();
+      d.highlights = d.highlights.filter((x) => x.id !== highlightId);
+      d.highlight_stories = d.highlight_stories.filter((x) => x.highlight_id !== highlightId);
+      saveDemo(d); return;
+    }
+    const { error } = await supabase.from('highlights').delete().eq('id', highlightId);
+    if (error) throw error;
+  },
+
+  async removeFromHighlight(highlightId, storyId) {
+    if (isDemo) {
+      const d = loadDemo();
+      d.highlight_stories = d.highlight_stories
+        .filter((x) => !(x.highlight_id === highlightId && x.story_id === storyId));
+      saveDemo(d); return;
+    }
+    const { error } = await supabase.from('highlight_stories').delete()
+      .eq('highlight_id', highlightId).eq('story_id', storyId);
+    if (error) throw error;
+  },
+
+  async getMyStories(userId) {
+    if (isDemo) return loadDemo().stories.filter((x) => x.user_id === userId);
+    const { data, error } = await supabase.from('stories').select('*')
+      .eq('user_id', userId).order('created_at', { ascending: false }).limit(100);
+    if (error) throw error;
+    return data;
+  },
+
   async startConversation(meId, memberIds, title = '') {
     const members = [...new Set([meId, ...memberIds])];
     if (isDemo) {
@@ -440,6 +511,21 @@ export const api = {
       d.conversations.unshift(conv);
       members.forEach((id) => d.conversation_members.push({ conversation_id: conv.id, user_id: id }));
       saveDemo(d); return conv.id;
+    }
+    if (members.length === 2) {
+      const { data: mine } = await supabase.from('conversation_members')
+        .select('conversation_id').eq('user_id', meId);
+      const ids = (mine || []).map((m) => m.conversation_id);
+      if (ids.length) {
+        const { data: theirs } = await supabase.from('conversation_members')
+          .select('conversation_id').eq('user_id', members[1]).in('conversation_id', ids);
+        const shared = (theirs || []).map((m) => m.conversation_id);
+        if (shared.length) {
+          const { data: direct } = await supabase.from('conversations')
+            .select('id').in('id', shared).eq('type', 'direct').limit(1);
+          if (direct?.length) return direct[0].id;
+        }
+      }
     }
     const { data: conv, error } = await supabase.from('conversations')
       .insert({ title, type: members.length > 2 ? 'group' : 'direct', created_by: meId }).select().single();
@@ -608,13 +694,20 @@ function enrichAll(d, byId, meId) {
     .sort((a, b) => {
       const last = (c) => c.messages.length ? new Date(c.messages[c.messages.length - 1].created_at) : new Date(c.created_at);
       return last(b) - last(a);
+    })
+    // Sin duplicados: un solo chat directo por persona (el con mensajes/reciente).
+    .filter((c, i, all) => {
+      if (c.is_group) return true;
+      const other = c.members.find((u) => u.id !== meId)?.id;
+      return all.findIndex((x) => !x.is_group
+        && x.members.find((u) => u.id !== meId)?.id === other) === i;
     });
 
   const reactionsByStory = {};
   (d.story_reactions || []).forEach((r) => push(reactionsByStory, r.story_id, r));
   const stories = (d.stories || [])
     .filter((s) => new Date(s.expires_at) > new Date())
-    .map((s) => ({ ...s, author: byId[s.user_id], reactions: reactionsByStory[s.id] || [] }));
+    .map((s) => ({ ...s, caption: s.caption || s.body || '', author: byId[s.user_id], reactions: reactionsByStory[s.id] || [] }));
   const hlStoryIds = {};
   (d.highlight_stories || []).forEach((x) => push(hlStoryIds, x.highlight_id, x.story_id));
   const storyById = Object.fromEntries((d.stories || []).map((s) => [s.id, { ...s, author: byId[s.user_id] }]));

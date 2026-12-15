@@ -35,7 +35,15 @@ function Avatar({ user, size = 40, ring = false }) {
   const inner = user?.avatar_url
     ? <img className="avatar" style={{ width: size, height: size }} src={user.avatar_url} alt={user.username || ''} />
     : <span className="avatar avatar-fallback" style={{ width: size, height: size, fontSize: size * 0.42 }}>{initials(user)}</span>;
-  return ring ? <span className="avatar-ring">{inner}</span> : inner;
+  return ring ? <span className={`avatar-ring${ring === 'seen' ? ' seen' : ring === 'close' ? ' close' : ''}`}>{inner}</span> : inner;
+}
+function seenStories(meId) {
+  try { return new Set(JSON.parse(localStorage.getItem(`qrew-seen-${meId}`) || '[]')); }
+  catch { return new Set(); }
+}
+function markStorySeen(meId, storyId) {
+  const set = seenStories(meId); set.add(storyId);
+  localStorage.setItem(`qrew-seen-${meId}`, JSON.stringify([...set].slice(-500)));
 }
 function RichText({ text, onProfile, onTag }) {
   if (!text) return null;
@@ -92,6 +100,7 @@ function parseHash() {
   const h = window.location.hash.replace(/^#\/?/, '');
   const [name, arg] = h.split('/');
   if (name === 'u' && arg) return { name: 'profile', username: decodeURIComponent(arg) };
+  if (name === 'messages' && arg) return { name, conversationId: decodeURIComponent(arg) };
   if (['explore', 'messages', 'notifications', 'settings'].includes(name)) return { name };
   return { name: 'feed' };
 }
@@ -109,6 +118,7 @@ export default function App() {
   const navigate = useCallback((v) => {
     setView(v);
     const hash = v.name === 'profile' ? `#/u/${encodeURIComponent(v.username)}`
+      : v.name === 'messages' && v.conversationId ? `#/messages/${encodeURIComponent(v.conversationId)}`
       : v.name === 'feed' ? '#/' : `#/${v.name}`;
     if (window.location.hash !== hash) window.history.pushState(null, '', hash);
     window.scrollTo({ top: 0 });
@@ -225,9 +235,9 @@ export default function App() {
         {view.name === 'feed' && <Feed {...shared} onCreate={() => setShowCreate(true)} />}
         {view.name === 'explore' && <Explore {...shared} />}
         {view.name === 'notifications' && <Notifications {...shared} />}
-        {view.name === 'messages' && <Messages {...shared} />}
+        {view.name === 'messages' && <Messages {...shared} initialConversationId={view.conversationId} />}
         {view.name === 'settings' && (
-          <SettingsPage me={me} themePref={themePref} setThemePref={setThemePref}
+          <SettingsPage me={me} data={data} themePref={themePref} setThemePref={setThemePref}
             refresh={() => refresh()} onMeUpdated={setMe}
             onSignOut={async () => { await api.signOut(); setMe(null); setData(null); }} />
         )}
@@ -355,6 +365,7 @@ function AuthScreen({ onAuth }) {
 function StoriesBar({ me, data, ctx, refresh, setStoryUser }) {
   const fileRef = useRef(null);
   const [busy, setBusy] = useState(false);
+  const [editorFile, setEditorFile] = useState(null);
   const byUser = useMemo(() => {
     const map = new Map();
     data.stories.forEach((s) => {
@@ -368,14 +379,19 @@ function StoriesBar({ me, data, ctx, refresh, setStoryUser }) {
       .sort((a, b) => (a.user.id === me.id ? -1 : b.user.id === me.id ? 1 : 0));
   }, [data, ctx, me.id]);
 
-  const addStory = async (e) => {
+  const addStory = (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
+    if (file) setEditorFile(file);
+  };
+
+  const publishStory = async (blob, closeFriends) => {
     setBusy(true);
     try {
+      const file = new File([blob], 'historia.jpg', { type: 'image/jpeg' });
       const url = await api.uploadImage(me.id, file);
-      await api.createStory(me.id, { image_url: url, caption: '' });
+      await api.createStory(me.id, { image_url: url, caption: '', close_friends: closeFriends });
+      setEditorFile(null);
       await refresh();
       setStoryUser(me.id);
     } catch (err) { alert(err.message || 'No se ha podido subir la historia.'); }
@@ -389,18 +405,126 @@ function StoriesBar({ me, data, ctx, refresh, setStoryUser }) {
         <small>{busy ? 'Subiendo…' : 'Tu historia'}</small>
       </button>
       <input ref={fileRef} type="file" accept="image/*" hidden onChange={addStory} />
-      {byUser.filter((x) => x.user.id !== me.id).map(({ user }) => (
-        <button key={user.id} className="story-item" onClick={() => setStoryUser(user.id)}>
-          <Avatar user={user} size={58} ring />
-          <small>{user.username}</small>
-        </button>
-      ))}
+      {byUser.filter((x) => x.user.id !== me.id).map(({ user, stories }) => {
+        const seen = seenStories(me.id);
+        const unseen = stories.some((st) => !seen.has(st.id));
+        return (
+          <button key={user.id} className="story-item" onClick={() => setStoryUser(user.id)}>
+            <Avatar user={user} size={58} ring={!unseen ? 'seen' : stories.some((st) => st.close_friends) ? 'close' : true} />
+            <small className={unseen ? '' : 'muted'}>{user.username}</small>
+          </button>
+        );
+      })}
       {byUser.some((x) => x.user.id === me.id) && (
         <button className="story-item" onClick={() => setStoryUser(me.id)}>
-          <Avatar user={me} size={58} ring />
+          <Avatar user={me} size={58} ring="seen" />
           <small>Ver la tuya</small>
         </button>
       )}
+      {editorFile && (
+        <StoryEditor file={editorFile} busy={busy}
+          onCancel={() => setEditorFile(null)} onPublish={publishStory} />
+      )}
+    </div>
+  );
+}
+
+const STORY_FILTERS = [
+  { id: 'normal', label: 'Normal', css: 'none' },
+  { id: 'vivido', label: 'Vívido', css: 'saturate(1.5) contrast(1.1)' },
+  { id: 'calido', label: 'Cálido', css: 'sepia(0.35) saturate(1.3) hue-rotate(-10deg)' },
+  { id: 'frio', label: 'Frío', css: 'saturate(0.9) hue-rotate(15deg) brightness(1.05)' },
+  { id: 'bn', label: 'B/N', css: 'grayscale(1) contrast(1.1)' },
+  { id: 'vintage', label: 'Vintage', css: 'sepia(0.55) contrast(0.95) brightness(1.05)' },
+  { id: 'melocoton', label: 'Melocotón', css: 'sepia(0.25) saturate(1.6) hue-rotate(-18deg) brightness(1.08)' },
+];
+
+function StoryEditor({ file, busy, onCancel, onPublish }) {
+  const [filter, setFilter] = useState(STORY_FILTERS[0]);
+  const [text, setText] = useState('');
+  const [textY, setTextY] = useState(70);
+  const [textColor, setTextColor] = useState('#ffffff');
+  const url = useMemo(() => URL.createObjectURL(file), [file]);
+  useEffect(() => () => URL.revokeObjectURL(url), [url]);
+
+  const publish = async (closeFriends) => {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, 1080 / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    const ctx2d = canvas.getContext('2d');
+    ctx2d.filter = filter.css;
+    ctx2d.drawImage(img, 0, 0, canvas.width, canvas.height);
+    ctx2d.filter = 'none';
+    if (text.trim()) {
+      const size = Math.round(canvas.width * 0.075);
+      ctx2d.font = `800 ${size}px system-ui, sans-serif`;
+      ctx2d.textAlign = 'center';
+      ctx2d.shadowColor = 'rgba(0,0,0,0.65)';
+      ctx2d.shadowBlur = size * 0.25;
+      ctx2d.fillStyle = textColor;
+      const words = text.trim().split(/\s+/);
+      const lines = [];
+      let line = '';
+      words.forEach((w) => {
+        if ((line + ' ' + w).trim().length > 22 && line) { lines.push(line); line = w; }
+        else line = (line + ' ' + w).trim();
+      });
+      if (line) lines.push(line);
+      lines.forEach((l, i) => {
+        ctx2d.fillText(l, canvas.width / 2, (canvas.height * textY) / 100 + i * size * 1.25);
+      });
+    }
+    canvas.toBlob((blob) => blob && onPublish(blob, closeFriends), 'image/jpeg', 0.88);
+  };
+
+  return (
+    <div className="story-editor" role="dialog" aria-label="Editar historia">
+      <div className="story-editor-frame">
+        <img src={url} alt="Tu historia" style={{ filter: filter.css }} />
+        {text.trim() && (
+          <p className="story-editor-text" style={{ top: `${textY}%`, color: textColor }}>{text}</p>
+        )}
+        <button className="icon-btn light story-editor-close" onClick={onCancel} aria-label="Cancelar">
+          <X size={24} />
+        </button>
+      </div>
+      <div className="story-editor-tools">
+        <div className="story-filters">
+          {STORY_FILTERS.map((f) => (
+            <button key={f.id} className={filter.id === f.id ? 'on' : ''} onClick={() => setFilter(f)}>
+              <img src={url} alt="" style={{ filter: f.css }} />
+              <small>{f.label}</small>
+            </button>
+          ))}
+        </div>
+        <div className="story-text-row">
+          <input value={text} maxLength={80} placeholder="Añade un texto…"
+            onChange={(e) => setText(e.target.value)} />
+          {['#ffffff', '#14161a', '#ffb59e', '#ffe066', '#2ecc71'].map((c) => (
+            <button key={c} className={`color-dot${textColor === c ? ' on' : ''}`}
+              style={{ background: c }} aria-label={`Color ${c}`}
+              onClick={() => setTextColor(c)} />
+          ))}
+        </div>
+        {text.trim() && (
+          <label className="story-text-pos">Posición del texto
+            <input type="range" min="12" max="88" value={textY}
+              onChange={(e) => setTextY(Number(e.target.value))} />
+          </label>
+        )}
+        <div className="story-publish-row">
+          <button className="btn-primary" disabled={busy} onClick={() => publish(false)}>
+            {busy ? 'Subiendo…' : 'Tu historia'}
+          </button>
+          <button className="btn-close-friends" disabled={busy} onClick={() => publish(true)}>
+            ★ Mejores amigos
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -417,16 +541,58 @@ function StoryViewer({ me, data, startUserId, onClose, refresh, goProfile }) {
   }, [data]);
   const startIdx = Math.max(0, groups.findIndex((g) => g.user.id === startUserId));
   const [gi, setGi] = useState(startIdx);
-  const [si, setSi] = useState(0);
+  const [si, setSi] = useState(() => (startUserId === me.id ? Math.max(0, (groups[startIdx]?.stories.length || 1) - 1) : 0));
+  const [reply, setReply] = useState('');
+  const [sent, setSent] = useState(false);
+  const [confirmDeleteStory, setConfirmDeleteStory] = useState(false);
+  const [showReactions, setShowReactions] = useState(false);
+  const touchY = useRef(null);
+  const [kbOffset, setKbOffset] = useState(0);
+  const [dragY, setDragY] = useState(0);
+  const [closing, setClosing] = useState(false);
+  useEffect(() => {
+    const scrollY = window.scrollY;
+    const prev = {
+      overflow: document.body.style.overflow,
+      position: document.body.style.position,
+      top: document.body.style.top,
+      width: document.body.style.width,
+    };
+    document.body.style.overflow = 'hidden';
+    document.body.style.position = 'fixed';
+    document.body.style.top = `-${scrollY}px`;
+    document.body.style.width = '100%';
+    const vv = window.visualViewport;
+    const onResize = () => {
+      if (!vv) return;
+      setKbOffset(Math.max(0, window.innerHeight - vv.height - vv.offsetTop));
+    };
+    vv?.addEventListener('resize', onResize);
+    vv?.addEventListener('scroll', onResize);
+    return () => {
+      document.body.style.overflow = prev.overflow;
+      document.body.style.position = prev.position;
+      document.body.style.top = prev.top;
+      document.body.style.width = prev.width;
+      window.scrollTo(0, scrollY);
+      vv?.removeEventListener('resize', onResize);
+      vv?.removeEventListener('scroll', onResize);
+    };
+  }, []);
   const group = groups[gi];
   const story = group?.stories[si];
 
   useEffect(() => {
-    if (!story) return undefined;
+    if (story && story.user_id !== me.id) markStorySeen(me.id, story.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [story?.id]);
+
+  useEffect(() => {
+    if (!story || showReactions || reply) return undefined;
     const t = setTimeout(() => next(), 5000);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gi, si]);
+  }, [gi, si, reply, showReactions]);
 
   if (!group || !story) return null;
   const next = () => {
@@ -441,7 +607,25 @@ function StoryViewer({ me, data, startUserId, onClose, refresh, goProfile }) {
 
   return (
     <div className="story-viewer" role="dialog" aria-label="Historias">
-      <div className="story-frame">
+      <div className={`story-frame${closing ? ' closing' : ''}`}
+        style={dragY ? { transform: `translateY(${dragY}px) scale(${1 - Math.min(dragY, 300) / 1500})`, opacity: 1 - Math.min(dragY, 400) / 900 } : undefined}
+        onTouchStart={(e) => { touchY.current = e.touches[0].clientY; }}
+        onTouchMove={(e) => {
+          if (touchY.current === null) return;
+          const dy = e.touches[0].clientY - touchY.current;
+          if (dy > 0) setDragY(dy);
+        }}
+        onTouchEnd={(e) => {
+          if (touchY.current === null) return;
+          const dy = e.changedTouches[0].clientY - touchY.current;
+          if (dy < -50) setShowReactions(true);
+          else if (dy > 110) {
+            setClosing(true);
+            setTimeout(onClose, 220);
+          } else if (dy > 40 && showReactions) setShowReactions(false);
+          setDragY(0);
+          touchY.current = null;
+        }}>
         <img src={story.image_url} alt={story.caption || 'Historia'} />
         <div className="story-progress">
           {group.stories.map((s, i) => (
@@ -451,25 +635,29 @@ function StoryViewer({ me, data, startUserId, onClose, refresh, goProfile }) {
         <header className="story-head">
           <button className="user-row-main light" onClick={() => { onClose(); goProfile(group.user.username); }}>
             <Avatar user={group.user} size={34} />
-            <span className="user-meta"><b>{group.user.username}</b><small>{timeAgo(story.created_at)}</small></span>
+            <span className="user-meta"><b>{group.user.username}{story.close_friends ? ' ★' : ''}</b><small>{timeAgo(story.created_at)}{story.close_friends ? ' · Mejores amigos' : ''}</small></span>
           </button>
           <div className="story-head-actions">
             {story.user_id === me.id && (
               <>
                 <button className="icon-btn light" title="Guardar en destacadas"
                   onClick={async () => {
-                    const title = prompt('Nombre de la destacada:', 'Destacadas');
-                    if (!title) return;
-                    await api.createHighlight(me.id, { title, cover_url: story.image_url, story_id: story.id });
+                    await api.createHighlight(me.id, { title: 'Destacadas', cover_url: story.image_url, story_id: story.id });
                     await refresh();
-                    alert('Guardada en destacadas ✨');
                   }}>
                   <Sparkles size={20} />
                 </button>
-                <button className="icon-btn light" title="Eliminar historia"
-                  onClick={async () => { if (confirm('¿Eliminar esta historia?')) { await api.deleteStory(story.id); await refresh(); onClose(); } }}>
-                  <Trash2 size={20} />
-                </button>
+                {confirmDeleteStory ? (
+                  <button className="btn-danger small"
+                    onClick={async () => { await api.deleteStory(story.id); await refresh(); onClose(); }}>
+                    Eliminar
+                  </button>
+                ) : (
+                  <button className="icon-btn light" title="Eliminar historia"
+                    onClick={() => setConfirmDeleteStory(true)}>
+                    <Trash2 size={20} />
+                  </button>
+                )}
               </>
             )}
             <button className="icon-btn light" onClick={onClose} aria-label="Cerrar"><X size={24} /></button>
@@ -477,6 +665,23 @@ function StoryViewer({ me, data, startUserId, onClose, refresh, goProfile }) {
         </header>
         {story.caption && <p className="story-caption">{story.caption}</p>}
         {story.user_id !== me.id && (
+          <form className="story-reply" style={{ transform: `translateY(-${kbOffset}px)` }} onSubmit={async (e) => {
+            e.preventDefault();
+            if (!reply.trim()) return;
+            const convId = await api.startConversation(me.id, [story.user_id]);
+            await api.sendMessage(me.id, convId, `↩️ Historia: ${reply.trim()}`);
+            setReply(''); setSent(true);
+            setTimeout(() => setSent(false), 2000);
+            await refresh();
+          }}>
+            <input value={reply} onChange={(e) => setReply(e.target.value)}
+              placeholder={sent ? 'Respuesta enviada ✓' : `Responder a ${group.user.username}…`} />
+            <button type="button" className="story-react-toggle" aria-label="Reacciones"
+              onClick={() => setShowReactions(!showReactions)}>🙂</button>
+            <button type="submit" aria-label="Enviar respuesta"><Send size={18} /></button>
+          </form>
+        )}
+        {story.user_id !== me.id && showReactions && (
           <div className="story-reactions">
             {['❤️', '🔥', '😂', '😮', '🍑'].map((emoji) => (
               <button key={emoji} aria-label={`Reaccionar ${emoji}`}
@@ -736,6 +941,9 @@ function PostCard({ me, post, refresh, goProfile, navigate }) {
           <p key={c.id} className="comment-line">
             <button className="link-btn bold" onClick={() => goProfile(c.author?.username)}>{c.author?.username}</button>{' '}
             <RichText text={c.text} onProfile={goProfile} /> <small className="muted">{timeAgo(c.created_at)}</small>
+            {c.author && c.author.id !== me.id && (
+              <button className="link-btn muted small" onClick={() => setComment(`@${c.author.username} `)}>Responder</button>
+            )}
           </p>
         ))}
         <form className="comment-form" onSubmit={(e) => {
@@ -1054,28 +1262,52 @@ function Notifications({ me, data, refresh, goProfile, navigate }) {
           <p>Aún no tienes notificaciones. Cuando tu Qrew interactúe contigo, lo verás aquí.</p>
         </div>
       )}
-      {data.notifications.map((n) => (
-        <button key={n.id} className={n.is_read ? 'notif-row' : 'notif-row unread'}
-          onClick={() => {
-            if (n.type === 'message') navigate({ name: 'messages' });
-            else if (n.actor) goProfile(n.actor.username);
-          }}>
-          <Avatar user={n.actor} size={44} />
-          <span className="notif-text">
-            <b>{n.actor?.username || 'Alguien'}</b> {NOTIF_TEXT[n.type] || 'ha interactuado contigo'}
-            {n.body ? <span className="notif-body">«{n.body.slice(0, 90)}»</span> : null}
-            <small>{timeAgo(n.created_at)}</small>
-          </span>
-          {!n.is_read && <span className="unread-dot" />}
-        </button>
-      ))}
+      {(() => {
+        const groups = [];
+        const byKey = new Map();
+        data.notifications.forEach((n) => {
+          const key = `${n.type}|${n.post_id || ''}|${n.conversation_id || ''}`;
+          if (byKey.has(key) && n.type !== 'follow' && n.type !== 'follow_request') {
+            byKey.get(key).items.push(n);
+          } else {
+            const g = { key: n.id, first: n, items: [n] };
+            byKey.set(key, g); groups.push(g);
+          }
+        });
+        return groups.map(({ key, first: n, items }) => {
+          const actors = [...new Map(items.map((x) => [x.actor_id, x.actor])).values()].filter(Boolean);
+          const names = actors.length <= 1
+            ? (n.actor?.username || 'Alguien')
+            : actors.length === 2
+              ? `${actors[0].username} y ${actors[1].username}`
+              : `${actors[0].username} y ${actors.length - 1} más`;
+          const unread = items.some((x) => !x.is_read);
+          return (
+            <button key={key} className={unread ? 'notif-row unread' : 'notif-row'}
+              onClick={() => {
+                if (n.type === 'message') navigate({ name: 'messages', conversationId: n.conversation_id });
+                else if (n.actor) goProfile(n.actor.username);
+              }}>
+              <Avatar user={n.actor} size={44} />
+              <span className="notif-text">
+                <b>{names}</b> {NOTIF_TEXT[n.type] || 'ha interactuado contigo'}
+                {items.length > 1 && n.type === 'message' ? ` (${items.length})` : ''}
+                {n.body ? <span className="notif-body">«{n.body.slice(0, 90)}»</span> : null}
+                <small>{timeAgo(n.created_at)}</small>
+              </span>
+              {unread && <span className="unread-dot" />}
+            </button>
+          );
+        });
+      })()}
     </section>
   );
 }
 
 /* ---------------- mensajes ---------------- */
-function Messages({ me, data, ctx, refresh, goProfile }) {
-  const [openId, setOpenId] = useState(null);
+function Messages({ me, data, ctx, refresh, goProfile, initialConversationId }) {
+  const [openId, setOpenId] = useState(initialConversationId || null);
+  useEffect(() => { if (initialConversationId) setOpenId(initialConversationId); }, [initialConversationId]);
   const [showNew, setShowNew] = useState(false);
   const open = data.conversations.find((c) => c.id === openId);
 
@@ -1225,6 +1457,8 @@ function Profile({ me, data, ctx, username, refresh, goProfile, navigate, setSto
   const [editing, setEditing] = useState(false);
   const [selected, setSelected] = useState(null);
   const [hlViewer, setHlViewer] = useState(null);
+  const [followList, setFollowList] = useState(null);
+  const [editingHl, setEditingHl] = useState(null);
   if (!user) return <section className="page"><p className="empty">Usuario no encontrado.</p></section>;
 
   const isMe = user.id === me.id;
@@ -1243,7 +1477,7 @@ function Profile({ me, data, ctx, username, refresh, goProfile, navigate, setSto
   const messageUser = async () => {
     const id = await api.startConversation(me.id, [user.id]);
     await refresh();
-    navigate({ name: 'messages' });
+    navigate({ name: 'messages', conversationId: id });
     return id;
   };
 
@@ -1251,52 +1485,75 @@ function Profile({ me, data, ctx, username, refresh, goProfile, navigate, setSto
     <section className="page profile">
       {user.cover_url && <img className="profile-cover" src={user.cover_url} alt="" />}
       <header className="profile-head">
-        <button className="profile-avatar-btn" disabled={!hasStory || !visible}
-          onClick={() => setStoryUser(user.id)} aria-label={hasStory ? 'Ver historia' : 'Foto de perfil'}>
-          <Avatar user={user} size={92} ring={hasStory && visible} />
-        </button>
-        <div className="profile-info">
-          <div className="profile-title">
-            <h2>{user.username}{user.is_private && <Lock size={15} className="inline-icon" />}</h2>
-            {isMe ? (
-              <>
-                <button className="btn-secondary small" onClick={() => setEditing(true)}>Editar perfil</button>
-                <button className="btn-secondary small" onClick={() => navigate({ name: 'settings' })}>Ajustes</button>
-              </>
-            ) : (
-              <>
-                <button className={status ? 'btn-secondary small' : 'btn-primary small'}
-                  onClick={async () => { await api.toggleFollow(me, user, status); await refresh(); }}>
-                  {status === 'accepted' ? 'Siguiendo' : status === 'pending' ? 'Solicitado' : user.is_private ? 'Solicitar seguir' : 'Seguir'}
-                </button>
-                <button className="btn-secondary small" onClick={messageUser}>Mensaje</button>
-              </>
-            )}
+        <div className="profile-top">
+          <button className="profile-avatar-btn" disabled={!hasStory || !visible}
+            onClick={() => setStoryUser(user.id)} aria-label={hasStory ? 'Ver historia' : 'Foto de perfil'}>
+            <Avatar user={user} size={88} ring={hasStory && visible ? (data.stories.some((st) => st.user_id === user.id && !seenStories(me.id).has(st.id)) ? true : 'seen') : false} />
+          </button>
+          <div className="profile-info">
+            <p className="profile-name">{user.full_name || user.username}</p>
+            <ul className="profile-stats">
+              <li><b>{mine.length}</b> publicaciones</li>
+              <li><button className="stat-btn" onClick={() => setFollowList('followers')}><b>{ctx.followersOf(user.id)}</b> seguidores</button></li>
+              <li><button className="stat-btn" onClick={() => setFollowList('following')}><b>{ctx.followingOf(user.id)}</b> seguidos</button></li>
+            </ul>
           </div>
-          <ul className="profile-stats">
-            <li><b>{mine.length}</b> publicaciones</li>
-            <li><b>{ctx.followersOf(user.id)}</b> seguidores</li>
-            <li><b>{ctx.followingOf(user.id)}</b> seguidos</li>
-          </ul>
-          <p className="profile-name">{user.full_name}</p>
+        </div>
+        <div className="profile-bio-block">
+          <p className="profile-username">@{user.username}{user.is_private && <Lock size={14} className="inline-icon" />}</p>
           {user.bio && <p className="profile-bio"><RichText text={user.bio} onProfile={goProfile} /></p>}
           {user.website && (
             <a className="profile-web" href={user.website.startsWith('http') ? user.website : `https://${user.website}`}
               target="_blank" rel="noreferrer">{user.website}</a>
           )}
         </div>
+        <div className="profile-actions">
+          {isMe ? (
+            <>
+              <button className="btn-secondary" onClick={() => setEditing(true)}>Editar perfil</button>
+              <button className="btn-secondary" onClick={async () => {
+                const url = `${window.location.origin}/#/u/${user.username}`;
+                if (navigator.share) { try { await navigator.share({ title: 'Qrew', url }); } catch { /* cancelado */ } }
+                else await navigator.clipboard.writeText(url);
+              }}>Compartir perfil</button>
+              <button className="btn-secondary profile-actions-icon" onClick={() => navigate({ name: 'settings' })} aria-label="Ajustes"><Settings size={18} /></button>
+            </>
+          ) : (
+            <>
+              <button className={status ? 'btn-secondary' : 'btn-primary'}
+                onClick={async () => { await api.toggleFollow(me, user, status); await refresh(); }}>
+                {status === 'accepted' ? 'Siguiendo' : status === 'pending' ? 'Solicitado' : user.is_private ? 'Solicitar seguir' : 'Seguir'}
+              </button>
+              <button className="btn-secondary" onClick={messageUser}>Mensaje</button>
+            </>
+          )}
+        </div>
       </header>
 
-      {visible && highlights.length > 0 && (
+      {visible && (highlights.length > 0 || isMe) && (
         <div className="highlights-row">
           {highlights.map((h) => (
-            <button key={h.id} className="highlight-item" onClick={() => setHlViewer(h)}>
-              {h.cover_url
-                ? <img className="avatar highlight-cover" src={h.cover_url} alt="" />
-                : <span className="avatar avatar-fallback highlight-cover"><Sparkles size={20} /></span>}
-              <small>{h.title}</small>
-            </button>
+            <span key={h.id} className="highlight-wrap">
+              <button className="highlight-item" onClick={() => setHlViewer(h)}>
+                {h.cover_url
+                  ? <img className="avatar highlight-cover" src={h.cover_url} alt="" />
+                  : <span className="avatar avatar-fallback highlight-cover"><Sparkles size={20} /></span>}
+                <small>{h.title}</small>
+              </button>
+            </span>
           ))}
+          {isMe && (
+            <button className="highlight-item" onClick={async () => {
+              try {
+                const h = await api.createHighlight(me.id, { title: 'Destacada', cover_url: '' });
+                await refresh();
+                setEditingHl({ ...h, stories: [] });
+              } catch (e) { alert(e.message || 'No se ha podido crear la destacada.'); }
+            }}>
+              <span className="avatar avatar-fallback highlight-cover highlight-new">+</span>
+              <small>Nueva</small>
+            </button>
+          )}
         </div>
       )}
 
@@ -1347,7 +1604,41 @@ function Profile({ me, data, ctx, username, refresh, goProfile, navigate, setSto
         </div>
       )}
       {hlViewer && (
-        <HighlightViewer highlight={hlViewer} onClose={() => setHlViewer(null)} />
+        <HighlightViewer highlight={hlViewer} canEdit={isMe} onClose={() => setHlViewer(null)} onEdit={() => { setEditingHl(hlViewer); setHlViewer(null); }} />
+      )}
+      {followList && (() => {
+        const ids = data.follows
+          .filter((f) => f.status === 'accepted'
+            && (followList === 'followers' ? f.following_id === user.id : f.follower_id === user.id))
+          .map((f) => followList === 'followers' ? f.follower_id : f.following_id);
+        const people = ids.map((id) => data.usersById[id]).filter(Boolean);
+        return (
+          <div className="modal-backdrop" onClick={() => setFollowList(null)}>
+            <div className="modal" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-head">
+                <h2>{followList === 'followers' ? 'Seguidores' : 'Seguidos'}</h2>
+                <button className="icon-btn" onClick={() => setFollowList(null)} aria-label="Cerrar"><X size={20} /></button>
+              </div>
+              {people.length === 0
+                ? <p className="empty">Nadie por aquí todavía.</p>
+                : (
+                  <div className="follow-list">
+                    {people.map((u) => (
+                      <button key={u.id} className="follow-row"
+                        onClick={() => { setFollowList(null); goProfile(u.username); }}>
+                        <Avatar user={u} size={44} />
+                        <span><b>{u.username}</b>{u.full_name && <small>{u.full_name}</small>}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+            </div>
+          </div>
+        );
+      })()}
+      {editingHl && (
+        <HighlightEditor me={me} highlight={data.highlights.find((h) => h.id === editingHl.id) || editingHl}
+          onClose={() => setEditingHl(null)} refresh={refresh} />
       )}
       {editing && (
         <EditProfile me={me} onClose={() => setEditing(false)}
@@ -1357,13 +1648,104 @@ function Profile({ me, data, ctx, username, refresh, goProfile, navigate, setSto
   );
 }
 
-function HighlightViewer({ highlight, onClose }) {
+function HighlightEditor({ me, highlight, onClose, refresh }) {
+  const [title, setTitle] = useState(highlight.title || '');
+  const [myStories, setMyStories] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const coverRef = useRef(null);
+  const inHl = new Set((highlight.stories || []).map((x) => x.id));
+
+  useEffect(() => { api.getMyStories(me.id).then(setMyStories).catch(() => setMyStories([])); }, [me.id]);
+
+  const run = async (fn) => {
+    setBusy(true);
+    try { await fn(); await refresh(); } catch (e) { alert(e.message || 'No se ha podido guardar.'); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <h2>Editar destacada</h2>
+          <button className="icon-btn" onClick={onClose} aria-label="Cerrar"><X size={20} /></button>
+        </div>
+        <div className="hl-editor-head">
+          <button className="hl-cover-btn" onClick={() => coverRef.current.click()} disabled={busy}
+            aria-label="Cambiar foto de portada">
+            {highlight.cover_url
+              ? <img className="avatar highlight-cover" src={highlight.cover_url} alt="" />
+              : <span className="avatar avatar-fallback highlight-cover"><Sparkles size={20} /></span>}
+            <small>Cambiar portada</small>
+          </button>
+          <input ref={coverRef} type="file" accept="image/*" hidden onChange={async (e) => {
+            const file = e.target.files?.[0]; e.target.value = '';
+            if (!file) return;
+            await run(async () => {
+              const url = await api.uploadImage(me.id, file);
+              await api.updateHighlight(highlight.id, { cover_url: url });
+            });
+          }} />
+          <label>Nombre
+            <input value={title} maxLength={30} onChange={(e) => setTitle(e.target.value)} />
+          </label>
+        </div>
+        <button className="btn-primary" disabled={busy || !title.trim()}
+          onClick={() => run(() => api.updateHighlight(highlight.id, { title: title.trim() }))}>
+          Guardar nombre
+        </button>
+        <p className="side-title">Historias en esta destacada</p>
+        {myStories === null
+          ? <p className="empty">Cargando tus historias…</p>
+          : myStories.length === 0
+            ? <p className="empty">Aún no has subido historias.</p>
+            : (
+              <div className="hl-story-grid">
+                {myStories.map((st) => {
+                  const selected = inHl.has(st.id);
+                  return (
+                    <button key={st.id} className={`hl-story-pick${selected ? ' selected' : ''}`}
+                      disabled={busy} aria-pressed={selected}
+                      onClick={() => run(() => selected
+                        ? api.removeFromHighlight(highlight.id, st.id)
+                        : api.addToHighlight(highlight.id, st.id))}>
+                      <img src={st.image_url} alt="" loading="lazy" />
+                      <span>{selected ? '✓' : '+'}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+        {confirmDelete ? (
+          <div className="hl-delete-row">
+            <span>¿Eliminar esta destacada?</span>
+            <button className="btn-danger small" disabled={busy}
+              onClick={() => run(async () => { await api.deleteHighlight(highlight.id); onClose(); })}>
+              Sí, eliminar
+            </button>
+            <button className="btn-secondary small" onClick={() => setConfirmDelete(false)}>No</button>
+          </div>
+        ) : (
+          <button className="btn-danger-outline" disabled={busy} onClick={() => setConfirmDelete(true)}>
+            Eliminar destacada
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function HighlightViewer({ highlight, onClose, canEdit, onEdit }) {
   const [i, setI] = useState(0);
   const story = highlight.stories[i];
   if (!story) {
     return (
       <div className="story-viewer" onClick={onClose}>
-        <div className="empty-card"><p>Esta destacada aún no tiene historias.</p></div>
+        <div className="empty-card" onClick={(e) => e.stopPropagation()}>
+          <p>Esta destacada aún no tiene historias.</p>
+          {canEdit && <button className="btn-primary" onClick={onEdit}>Añadir historias</button>}
+        </div>
       </div>
     );
   }
@@ -1376,7 +1758,12 @@ function HighlightViewer({ highlight, onClose }) {
         </div>
         <header className="story-head">
           <span className="user-meta light"><b>{highlight.title}</b></span>
-          <button className="icon-btn light" onClick={onClose} aria-label="Cerrar"><X size={24} /></button>
+          <span className="story-head-actions">
+            {canEdit && (
+              <button className="btn-secondary small" onClick={onEdit}>Editar</button>
+            )}
+            <button className="icon-btn light" onClick={onClose} aria-label="Cerrar"><X size={24} /></button>
+          </span>
         </header>
         {story.caption && <p className="story-caption">{story.caption}</p>}
         <button className="story-nav left" onClick={() => setI(Math.max(0, i - 1))} aria-label="Anterior"><ChevronLeft size={28} /></button>
@@ -1449,8 +1836,11 @@ function urlBase64ToUint8Array(base64) {
 }
 
 /* ---------------- ajustes ---------------- */
-function SettingsPage({ me, themePref, setThemePref, refresh, onMeUpdated, onSignOut }) {
+function SettingsPage({ me, data, themePref, setThemePref, refresh, onMeUpdated, onSignOut }) {
   const [busy, setBusy] = useState(false);
+  const [closeFriends, setCloseFriends] = useState([]);
+  const [cfSearch, setCfSearch] = useState('');
+  useEffect(() => { api.getCloseFriends(me.id).then(setCloseFriends); }, [me.id]);
   const [installEvent, setInstallEvent] = useState(null);
   const [notifState, setNotifState] = useState(
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
@@ -1542,6 +1932,37 @@ function SettingsPage({ me, themePref, setThemePref, refresh, onMeUpdated, onSig
             }}>Activar</button>
           )}
         </div>
+      </div>
+
+      <div className="settings-card">
+        <h3>★ Mejores amigos</h3>
+        <p className="muted small">Las historias que marques con ★ en Inicio solo las verán estas personas (anillo verde).</p>
+        <input className="cf-search" value={cfSearch} placeholder="Buscar entre las personas que sigues…"
+          onChange={(e) => setCfSearch(e.target.value)} />
+        {(data?.users || []).filter((u) => u.id !== me.id
+          && (data?.follows || []).some((f) => f.follower_id === me.id && f.following_id === u.id && f.status === 'accepted')
+          && (`${u.username} ${u.full_name || ''}`.toLowerCase().includes(cfSearch.trim().toLowerCase()))
+        ).map((u) => {
+          const isCf = closeFriends.includes(u.id);
+          return (
+            <div className="user-row" key={u.id}>
+              <span className="user-row-main">
+                <Avatar user={u} size={40} />
+                <span className="user-meta"><b>{u.username}</b><small>{u.full_name}</small></span>
+              </span>
+              <button className={isCf ? 'btn-primary small' : 'btn-secondary small'}
+                onClick={async () => {
+                  await api.toggleCloseFriend(me.id, u.id, !isCf);
+                  setCloseFriends(isCf ? closeFriends.filter((x) => x !== u.id) : [...closeFriends, u.id]);
+                }}>
+                {isCf ? '★ En la lista' : 'Añadir'}
+              </button>
+            </div>
+          );
+        })}
+        {(data?.follows || []).filter((f) => f.follower_id === me.id && f.status === 'accepted').length === 0 && (
+          <p className="empty">Aún no sigues a nadie. Sigue a tu gente y aparecerán aquí.</p>
+        )}
       </div>
 
       <div className="settings-card">
